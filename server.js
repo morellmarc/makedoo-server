@@ -1720,6 +1720,12 @@ async function updateCatalogItem(kind, req, res) {
       meta.description = ''; meta.amazon = '';
       applyBookSheet(item, meta);
     }
+    // Lien du fichier de repères (lecture synchronisée du texte) : audios uniquement
+    if (kind === 'audio' && 'syncUrl' in req.body) {
+      const sync = String(req.body.syncUrl || '').trim().slice(0, 600);
+      if (sync && !/^https?:\/\//i.test(sync)) return res.status(400).json({ error: 'Le lien des repères doit être une URL valide (http/https)' });
+      if (sync) item.syncUrl = sync; else delete item.syncUrl;
+    }
     if (!Array.isArray(manifestContent.categories)) manifestContent.categories = [];
     if (!manifestContent.categories.includes(safeCategory)) manifestContent.categories.push(safeCategory);
     const msg = `Modification ${isAudio ? 'audio' : 'PDF'} : ${id}`;
@@ -1730,6 +1736,28 @@ async function updateCatalogItem(kind, req, res) {
 }
 app.post('/pdf-update', (req, res) => updateCatalogItem('pdf', req, res));
 app.post('/audio-update', (req, res) => updateCatalogItem('audio', req, res));
+
+// Relais de lecture des fichiers de repères (pCloud refuse souvent la lecture directe depuis le navigateur) :
+// uniquement une URL enregistrée dans le catalogue audio (champ syncUrl), taille limitée.
+app.get('/audio-sync-proxy', async (req, res) => {
+  try {
+    const url = String(req.query.url || '');
+    if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'URL invalide' });
+    const mRes = await fetch(`https://raw.githubusercontent.com/${GITHUB_REPO}/main/audio-manifest.json?t=${Date.now()}`);
+    const manifest = mRes.ok ? await mRes.json() : { tracks: [] };
+    if (!(manifest.tracks || []).some(t => t.syncUrl === url)) return res.status(403).json({ error: 'Fichier inconnu' });
+    const r = await fetch(url, { redirect: 'follow' });
+    if (!r.ok) return res.status(502).json({ error: 'Source indisponible' });
+    const txt = await r.text();
+    if (txt.length > 3 * 1024 * 1024) return res.status(413).json({ error: 'Fichier trop volumineux' });
+    let data;
+    try { data = JSON.parse(txt); } catch (e) { return res.status(422).json({ error: 'Fichier de repères invalide' }); }
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.json(data);
+  } catch (e) {
+    if (!res.headersSent) res.status(500).json({ error: 'Erreur relais' });
+  }
+});
 
 app.get('/debug-github-token', (req, res) => {
   res.json({
