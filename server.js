@@ -1739,6 +1739,24 @@ app.post('/audio-update', (req, res) => updateCatalogItem('audio', req, res));
 
 // Relais de lecture des fichiers de repères (pCloud refuse souvent la lecture directe depuis le navigateur) :
 // uniquement une URL enregistrée dans le catalogue audio (champ syncUrl), taille limitée.
+// Lien public pCloud (page « publink/show?code=… ») -> adresse de téléchargement direct
+async function resolvePcloudUrl(url) {
+  try {
+    const u = new URL(url);
+    if (!/pcloud/i.test(u.hostname)) return url;
+    const code = u.searchParams.get('code');
+    if (!code || !/^[A-Za-z0-9]+$/.test(code)) return url;
+    for (const api of ['api.pcloud.com', 'eapi.pcloud.com']) {
+      try {
+        const r = await fetch(`https://${api}/getpublinkdownload?code=${code}`);
+        const j = await r.json();
+        if (j.result === 0 && Array.isArray(j.hosts) && j.hosts.length && j.path) return `https://${j.hosts[0]}${j.path}`;
+      } catch (e) { /* essaie l'autre région */ }
+    }
+  } catch (e) { /* URL non analysable : on garde l'originale */ }
+  return url;
+}
+
 app.get('/audio-sync-proxy', async (req, res) => {
   try {
     const url = String(req.query.url || '');
@@ -1746,12 +1764,16 @@ app.get('/audio-sync-proxy', async (req, res) => {
     const mRes = await fetch(`https://raw.githubusercontent.com/${GITHUB_REPO}/main/audio-manifest.json?t=${Date.now()}`);
     const manifest = mRes.ok ? await mRes.json() : { tracks: [] };
     if (!(manifest.tracks || []).some(t => t.syncUrl === url)) return res.status(403).json({ error: 'Fichier inconnu' });
-    const r = await fetch(url, { redirect: 'follow' });
-    if (!r.ok) return res.status(502).json({ error: 'Source indisponible' });
+    const direct = await resolvePcloudUrl(url);
+    const r = await fetch(direct, { redirect: 'follow' });
+    if (!r.ok) return res.status(502).json({ error: 'Source indisponible (' + r.status + ')' });
     const txt = await r.text();
     if (txt.length > 3 * 1024 * 1024) return res.status(413).json({ error: 'Fichier trop volumineux' });
     let data;
-    try { data = JSON.parse(txt); } catch (e) { return res.status(422).json({ error: 'Fichier de repères invalide' }); }
+    try { data = JSON.parse(txt); } catch (e) {
+      const isHtml = /^\s*</.test(txt);
+      return res.status(422).json({ error: isHtml ? 'Ce lien ouvre une page web, pas le fichier : utiliser le lien de téléchargement direct' : 'Fichier de repères invalide' });
+    }
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.json(data);
   } catch (e) {
