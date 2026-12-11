@@ -1454,6 +1454,137 @@ app.post('/video-category-delete', videoAdmin(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// ── Bibliothèque de jeux HTML : games-manifest.json (même principe que la vidéothèque) ──
+const GAMES_MANIFEST_RAW = () => `https://raw.githubusercontent.com/${GITHUB_REPO}/main/games-manifest.json?t=${Date.now()}`;
+const GAMES_MANIFEST_API = () => `https://api.github.com/repos/${GITHUB_REPO}/contents/games-manifest.json`;
+
+async function getGamesManifest() {
+  const r = await fetch(GAMES_MANIFEST_API(), { headers: { 'Authorization': `token ${GITHUB_TOKEN}`, 'Accept': 'application/vnd.github+json' } });
+  if (r.status === 404) return { manifestContent: { version: '1.0', updated: '', categories: [], games: [] }, sha: undefined };
+  if (!r.ok) throw new Error('Lecture games-manifest.json échouée : ' + r.status);
+  const f = await r.json();
+  const manifestContent = JSON.parse(Buffer.from(f.content, 'base64').toString('utf8'));
+  if (!Array.isArray(manifestContent.categories)) manifestContent.categories = [];
+  if (!Array.isArray(manifestContent.games)) manifestContent.games = [];
+  return { manifestContent, sha: f.sha };
+}
+async function putGamesManifest(manifestContent, sha, message) {
+  manifestContent.updated = new Date().toISOString().split('T')[0];
+  const body = { message, content: Buffer.from(JSON.stringify(manifestContent, null, 2)).toString('base64') };
+  if (sha) body.sha = sha;
+  const r = await fetch(GAMES_MANIFEST_API(), {
+    method: 'PUT',
+    headers: { 'Authorization': `token ${GITHUB_TOKEN}`, 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  if (!r.ok) { const err = await r.json().catch(() => ({})); throw new Error('Écriture games-manifest.json échouée : ' + (err.message || r.status)); }
+}
+const isHttpUrl = (u) => /^https?:\/\//i.test(String(u || '').trim());
+// Valide et nettoie les 3 liens d'un jeu ; renvoie { error } ou { playUrl, downloadUrl, thumbUrl }
+function cleanGameLinks(b) {
+  const playUrl = String(b.playUrl || '').trim();
+  const downloadUrl = String(b.downloadUrl || '').trim();
+  const thumbUrl = String(b.thumbUrl || '').trim();
+  if (!playUrl && !downloadUrl) return { error: 'Au moins un lien est requis (jouer en ligne ou télécharger)' };
+  for (const u of [playUrl, downloadUrl, thumbUrl]) if (u && !isHttpUrl(u)) return { error: 'Les liens doivent être des URL valides (http/https)' };
+  return { playUrl, downloadUrl, thumbUrl };
+}
+
+app.get('/games-manifest', async (req, res) => {
+  try {
+    const r = await fetch(GAMES_MANIFEST_RAW());
+    if (!r.ok) return res.json({ version: '1.0', updated: null, games: [] });
+    res.json(await r.json());
+  } catch (e) { res.json({ version: '1.0', updated: null, games: [] }); }
+});
+
+app.get('/games-categories', async (req, res) => {
+  try {
+    const r = await fetch(GAMES_MANIFEST_RAW());
+    if (!r.ok) return res.json({ categories: [] });
+    const data = await r.json();
+    const categories = Array.isArray(data.categories) ? data.categories.slice() : [];
+    (data.games || []).forEach(g => { if (g.category && !categories.includes(g.category)) categories.push(g.category); });
+    categories.sort();
+    res.json({ categories });
+  } catch (e) { res.json({ categories: [] }); }
+});
+
+app.post('/publish-game', videoAdmin(async (req, res) => {
+  const { title = '', lang = 'fr', category = '' } = req.body;
+  if (!title.trim() || !category.trim()) return res.status(400).json({ error: 'Paramètres manquants (titre, catégorie)' });
+  const links = cleanGameLinks(req.body);
+  if (links.error) return res.status(400).json({ error: links.error });
+  const cat = safeCat(category);
+  if (!cat) return res.status(400).json({ error: 'Catégorie invalide' });
+  const { manifestContent, sha } = await getGamesManifest();
+  if (!manifestContent.categories.includes(cat)) manifestContent.categories.push(cat);
+  const id = makeCatalogId(manifestContent.games, cat, title.trim(), lang);
+  manifestContent.games = manifestContent.games.filter(g => g.id !== id);
+  manifestContent.games.push({ id, title: title.trim(), lang, category: cat, playUrl: links.playUrl, downloadUrl: links.downloadUrl, thumbUrl: links.thumbUrl });
+  await putGamesManifest(manifestContent, sha, `Catalogue jeux : ${title.trim()}`);
+  res.json({ ok: true, id });
+}));
+
+app.post('/game-update', videoAdmin(async (req, res) => {
+  const { id, title, lang, category } = req.body;
+  if (!id || !title || !title.trim() || !category || !category.trim()) return res.status(400).json({ error: 'Paramètres manquants (titre, catégorie)' });
+  const links = cleanGameLinks(req.body);
+  if (links.error) return res.status(400).json({ error: links.error });
+  const cat = safeCat(category);
+  if (!cat) return res.status(400).json({ error: 'Catégorie invalide' });
+  const { manifestContent, sha } = await getGamesManifest();
+  const item = manifestContent.games.find(x => x.id === id);
+  if (!item) return res.status(404).json({ error: 'Fiche introuvable' });
+  item.title = title.trim(); if (lang) item.lang = lang; item.category = cat;
+  item.playUrl = links.playUrl; item.downloadUrl = links.downloadUrl; item.thumbUrl = links.thumbUrl;
+  if (!manifestContent.categories.includes(cat)) manifestContent.categories.push(cat);
+  await putGamesManifest(manifestContent, sha, `Modification jeu : ${id}`);
+  res.json({ ok: true, item });
+}));
+
+app.post('/game-delete', videoAdmin(async (req, res) => {
+  const { id } = req.body;
+  if (!id) return res.status(400).json({ error: 'id manquant' });
+  const { manifestContent, sha } = await getGamesManifest();
+  manifestContent.games = manifestContent.games.filter(g => g.id !== id);
+  await putGamesManifest(manifestContent, sha, `Suppression jeu : ${id}`);
+  res.json({ ok: true });
+}));
+
+app.post('/games-category-create', videoAdmin(async (req, res) => {
+  const name = safeCat(req.body.name);
+  if (!name) return res.status(400).json({ error: 'Nom invalide' });
+  const { manifestContent, sha } = await getGamesManifest();
+  if (manifestContent.categories.includes(name)) return res.status(400).json({ error: 'Catégorie déjà existante' });
+  manifestContent.categories.push(name);
+  await putGamesManifest(manifestContent, sha, `Nouvelle catégorie jeux : ${name}`);
+  res.json({ ok: true, category: name });
+}));
+
+app.post('/games-category-rename', videoAdmin(async (req, res) => {
+  const { oldName } = req.body;
+  const newName = safeCat(req.body.newName);
+  if (!oldName || !newName) return res.status(400).json({ error: 'Paramètres manquants' });
+  const { manifestContent, sha } = await getGamesManifest();
+  if (newName !== oldName && manifestContent.categories.includes(newName)) return res.status(400).json({ error: 'Catégorie déjà existante' });
+  manifestContent.categories = manifestContent.categories.filter(c => c !== oldName);
+  manifestContent.categories.push(newName);
+  manifestContent.games.forEach(g => { if (g.category === oldName) g.category = newName; });
+  await putGamesManifest(manifestContent, sha, `Renommage catégorie jeux : ${oldName} → ${newName}`);
+  res.json({ ok: true, category: newName });
+}));
+
+app.post('/games-category-delete', videoAdmin(async (req, res) => {
+  const { name } = req.body;
+  if (!name) return res.status(400).json({ error: 'Nom manquant' });
+  const { manifestContent, sha } = await getGamesManifest();
+  if (manifestContent.games.some(g => g.category === name)) return res.status(400).json({ error: 'Catégorie non vide — impossible à supprimer' });
+  manifestContent.categories = manifestContent.categories.filter(c => c !== name);
+  await putGamesManifest(manifestContent, sha, `Suppression catégorie jeux : ${name}`);
+  res.json({ ok: true });
+}));
+
 app.post('/verify-admin-pin', (req, res) => {
   const { pin } = req.body;
   res.json({ ok: pinOk(pin) });
