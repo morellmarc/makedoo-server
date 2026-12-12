@@ -4,7 +4,7 @@
 //
 // Le téléphone n'envoie QUE la piste audio de la vidéo (pas la vidéo elle-même) :
 //   POST /studio/upload  → reçoit l'audio, lance le doublage en tâche de fond
-//   GET  /studio/status/:id, /studio/result/:id (audio AAC doublé), /studio/srt/:id
+//   GET  /studio/status/:id, /studio/result/:id (audio AAC doublé), /studio/srt/:id[?lang=src], /studio/subs/:id (JSON)
 // Étapes : audio → reconnaissance vocale (phrases + minutage) → traduction → voix de synthèse
 //          → calage sur le minutage d'origine → (option : fond sonore d'origine atténué) → AAC.
 // Le montage final (remplacement de la piste audio dans le MP4) est fait sur le téléphone.
@@ -121,6 +121,38 @@ function srtTime(t) {
   const p = (n, k = 2) => String(n).padStart(k, '0');
   return `${p(h)}:${p(m)}:${p(s)},${p(x, 3)}`;
 }
+// Découpe un sous-titre trop long en plusieurs (≤ max caractères, 2 lignes), réparti au prorata des caractères
+function splitCue(start, end, text, max = 84) {
+  text = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!text) return [];
+  const lines2 = (t) => {
+    if (t.length <= 42) return t;
+    const w = t.split(' '); if (w.length < 2) return t;
+    let best = 1, bd = 1e9, acc = 0;
+    for (let i = 0; i < w.length - 1; i++) { acc += w[i].length + 1; const d = Math.abs(acc - t.length / 2); if (d < bd) { bd = d; best = i + 1; } }
+    return w.slice(0, best).join(' ') + '\n' + w.slice(best).join(' ');
+  };
+  if (text.length <= max) return [{ s: start, e: end, t: lines2(text) }];
+  const words = text.split(' '), parts = []; let cur = '';
+  for (const w of words) { if (cur && (cur + ' ' + w).length > max) { parts.push(cur); cur = w; } else cur = cur ? cur + ' ' + w : w; }
+  if (cur) parts.push(cur);
+  const total = parts.reduce((a, p) => a + p.length, 0); let t0 = start;
+  return parts.map((p) => { const d = (end - start) * p.length / total; const c = { s: t0, e: t0 + d, t: lines2(p) }; t0 += d; return c; });
+}
+function makeCues(items) {
+  const out = [];
+  for (const it of items) for (const c of splitCue(it.s, it.e, it.t)) out.push(c);
+  out.sort((a, b) => a.s - b.s);
+  for (let i = 0; i < out.length; i++) {
+    const c = out[i];
+    c.e = Math.max(c.e, c.s + 0.8);
+    if (i + 1 < out.length) c.e = Math.min(c.e, out[i + 1].s - 0.02);
+    if (c.e <= c.s) c.e = c.s + 0.1;
+    c.s = Math.round(c.s * 1000) / 1000; c.e = Math.round(c.e * 1000) / 1000;
+  }
+  return out;
+}
+function cuesToSrt(cues) { return cues.map((c, i) => `${i + 1}\n${srtTime(c.s)} --> ${srtTime(c.e)}\n${c.t}\n`).join('\n'); }
 function buildSrt(segs) {
   return segs.map((s, i) => `${i + 1}\n${srtTime(s.start)} --> ${srtTime(s.end)}\n${s.dub || s.text}\n`).join('\n');
 }
@@ -328,10 +360,17 @@ module.exports = function registerStudio(app, deps) {
           const v = mix[off + k] + pcm.readInt16LE(k * 2);
           mix[off + k] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
         }
+        s.ds = pos; s.de = pos + dur;
         cursor = pos + dur + 0.15;
         fs.unlink(s.mp3, () => {});
         if (i % 20 === 0) setStep(job, 'mixing', 85 + 8 * i / segs.length, 'Calage de la voix sur la vidéo');
       }
+      // Sous-titres : langue d'origine (minutage d'origine) et langue doublée (minutage réel de la voix)
+      job.cues = {
+        src: makeCues(segs.map((x) => ({ s: x.start, e: x.end, t: x.text }))),
+        dst: makeCues(segs.map((x) => ({ s: x.ds != null ? x.ds : x.start, e: x.de != null ? x.de : x.end, t: x.dub || x.text }))),
+      };
+      job.srt = cuesToSrt(job.cues.dst); job.srtSrc = cuesToSrt(job.cues.src);
       const rawPath = path.join(dir, 'dub.raw');
       fs.writeFileSync(rawPath, Buffer.from(mix.buffer, 0, Math.ceil(duration * SR) * 2));
 
@@ -440,10 +479,20 @@ module.exports = function registerStudio(app, deps) {
 
   app.get('/studio/srt/:id', (req, res) => {
     const job = getJob(req, res); if (!job) return;
-    if (!job.srt) return res.status(409).json({ error: 'Pas encore prêt' });
+    const src = (req.query || {}).lang === 'src';
+    const body = src ? job.srtSrc : job.srt;
+    if (!body) return res.status(409).json({ error: 'Pas encore prêt' });
     res.setHeader('Content-Type', 'application/x-subrip; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="doublage.srt"');
-    res.end(job.srt);
+    res.setHeader('Content-Disposition', `attachment; filename="${src ? 'original' : 'doublage'}.srt"`);
+    res.end(body);
+  });
+
+  // Sous-titres en JSON (insérés dans la vidéo par le téléphone) : { src:[{s,e,t}], dst:[{s,e,t}] }
+  app.get('/studio/subs/:id', (req, res) => {
+    const job = getJob(req, res); if (!job) return;
+    if (!job.cues) return res.status(409).json({ error: 'Pas encore prêt' });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(job.cues);
   });
 
   app.post('/studio/cancel/:id', (req, res) => {
@@ -460,4 +509,6 @@ module.exports.segmentsFromWords = segmentsFromWords;
 module.exports.segmentsFromText = segmentsFromText;
 module.exports.splitSentences = splitSentences;
 module.exports.buildSrt = buildSrt;
+module.exports.makeCues = makeCues;
+module.exports.cuesToSrt = cuesToSrt;
 module.exports.VOICES = VOICES;
