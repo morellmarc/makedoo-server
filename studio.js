@@ -21,7 +21,9 @@ const ROOT = path.join(os.tmpdir(), 'makedoo-studio');
 const MAX_UPLOAD = (Number(process.env.STUDIO_MAX_MB) || 400) * 1024 * 1024;
 const MAX_DURATION = 4 * 3600;           // 4 h
 const KEEP_MS = 3 * 3600 * 1000;         // résultats conservés 3 h
-const SR = 16000;                        // fréquence de travail (voix)
+const SR = 16000;                                        // fréquence de travail (voix)
+const MAX_LAG = +process.env.STUDIO_MAX_LAG || 2.5;     // retard toléré de la voix sur l'image (s)
+const MAX_TEMPO = +process.env.STUDIO_MAX_TEMPO || 1.3;  // accélération maximale d'une phrase
 
 // Voix Azure Neural : une femme (f) et un homme (m) par langue
 const VOICES = {
@@ -310,20 +312,23 @@ module.exports = function registerStudio(app, deps) {
         let pcm = await decodeMp3(s.mp3);
         let dur = pcm.length / 2 / SR;
         const nextStart = i + 1 < segs.length ? segs[i + 1].start : duration + 3;
-        const slot = Math.max(0.5, nextStart - s.start - 0.08);
-        if (dur > slot * 1.03) {
-          const tempo = Math.min(1.5, dur / slot);
+        // Placement « élastique » : la phrase démarre à son instant d'origine, ou juste après la précédente si celle-ci
+        // a débordé. Un retard (MAX_LAG) est toléré et se résorbe dans les pauses suivantes ; on n'accélère que si
+        // même ce retard ne suffit pas, et jamais au-delà de MAX_TEMPO (voix plus naturelle, moins de « débit pressé »).
+        const pos = Math.max(s.start, cursor);
+        const avail = Math.max(0.6, nextStart - pos + MAX_LAG - 0.1);
+        if (dur > avail * 1.02) {
+          const tempo = Math.min(MAX_TEMPO, dur / avail);
           pcm = await decodeMp3(s.mp3, tempo);
           dur = pcm.length / 2 / SR;
         }
-        const pos = Math.max(s.start, cursor);
         const off = Math.round(pos * SR);
         const n = Math.min(pcm.length / 2, total - off);
         for (let k = 0; k < n; k++) {
           const v = mix[off + k] + pcm.readInt16LE(k * 2);
           mix[off + k] = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
         }
-        cursor = pos + dur + 0.04;
+        cursor = pos + dur + 0.15;
         fs.unlink(s.mp3, () => {});
         if (i % 20 === 0) setStep(job, 'mixing', 85 + 8 * i / segs.length, 'Calage de la voix sur la vidéo');
       }
