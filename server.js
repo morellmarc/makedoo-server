@@ -905,6 +905,18 @@ app.post('/stt-file/cancel', (req, res) => {
   res.json({ ok: true });
 });
 
+// ── Makedoo Video Studio (doublage de vidéos) — module séparé : studio.js (à placer à côté de ce fichier) ──
+try {
+  require('./studio')(app, {
+    ffmpegPath, pinOk, fetch,
+    googleKey: GOOGLE_KEY, googleTranslate,
+    azureKey: AZURE_KEY, azureTTS, googleTTS, AZURE_VOICES,
+  });
+  console.log('🎬 Makedoo Video Studio actif');
+} catch (e) {
+  console.error('Video Studio non chargé :', e.message);
+}
+
 // ── Publication vers makedoo-library (GitHub) ──────────────────
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const GITHUB_REPO = 'morellmarc/makedoo-library';
