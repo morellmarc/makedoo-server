@@ -313,6 +313,18 @@ module.exports = function registerStudio(app, deps) {
       });
       job.srt = buildSrt(segs);
 
+      // Mode « sous-titres seuls » : pas de voix de synthèse ; le téléphone ajoute les sous-titres à la vidéo d'origine
+      if (job.mode === 'subs') {
+        job.cues = {
+          src: makeCues(segs.map((x) => ({ s: x.start, e: x.end, t: x.text }))),
+          dst: makeCues(segs.map((x) => ({ s: x.start, e: x.end, t: x.dub || x.text }))),
+        };
+        job.srt = cuesToSrt(job.cues.dst); job.srtSrc = cuesToSrt(job.cues.src);
+        for (const f of [wav, job.inPath]) fs.unlink(f, () => {});
+        setStep(job, 'done', 100, 'Terminé');
+        return;
+      }
+
       // 3. Voix de synthèse
       const voice = (VOICES[job.dst] || {})[job.gender] || (deps.AZURE_VOICES && deps.AZURE_VOICES[job.dst]);
       let ttsDone = 0, fails = 0;
@@ -428,7 +440,7 @@ module.exports = function registerStudio(app, deps) {
     const dir = path.join(ROOT, id);
     fs.mkdirSync(dir, { recursive: true });
     const job = {
-      id, dir, src, dst, gender: q.gender === 'm' ? 'm' : 'f', bg: q.bg === '1',
+      id, dir, src, dst, gender: q.gender === 'm' ? 'm' : 'f', bg: q.bg === '1', mode: q.mode === 'subs' ? 'subs' : 'dub',
       inPath: path.join(dir, 'input.bin'), created: Date.now(), updated: Date.now(),
       state: 'receiving', pct: 0, msg: 'Réception', cancel: false,
     };
@@ -465,7 +477,7 @@ module.exports = function registerStudio(app, deps) {
   app.get('/studio/status/:id', (req, res) => {
     const job = getJob(req, res); if (!job) return;
     res.json({
-      id: job.id, state: job.state, pct: job.pct, msg: job.msg, error: job.error || null,
+      id: job.id, mode: job.mode, state: job.state, pct: job.pct, msg: job.msg, error: job.error || null,
       duration: job.duration || null, segments: job.segments || 0, fails: job.fails || 0,
       outBytes: job.outBytes || 0,
     });
