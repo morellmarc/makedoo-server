@@ -192,14 +192,17 @@ module.exports = function registerStudio(app, deps) {
       return t.map((x) => x.translatedText);
     },
     // renvoie un Buffer mp3
-    async tts(text, languageCode, voice) {
+    async tts(text, languageCode, voice, st) {
+      st = st || {};
+      const note = (m) => { st.errors = st.errors || []; if (st.errors.length < 4 && !st.errors.includes(m)) st.errors.push(m); };
       if (deps.azureKey) {
-        try { return Buffer.from(await deps.azureTTS(esc(text), languageCode, 1, voice), 'base64'); } catch (e) { /* repli */ }
+        try { const b = Buffer.from(await deps.azureTTS(esc(text), languageCode, 1, voice), 'base64'); st.azure = (st.azure || 0) + 1; return b; } catch (e) { note(`Azure ${voice} : ${e.message}`); }
         const fallback = deps.AZURE_VOICES && deps.AZURE_VOICES[languageCode];
         if (fallback && fallback !== voice) {
-          try { return Buffer.from(await deps.azureTTS(esc(text), languageCode, 1, fallback), 'base64'); } catch (e) { /* repli */ }
+          try { const b = Buffer.from(await deps.azureTTS(esc(text), languageCode, 1, fallback), 'base64'); st.azureFallback = (st.azureFallback || 0) + 1; return b; } catch (e) { note(`Azure ${fallback} : ${e.message}`); }
         }
       }
+      st.google = (st.google || 0) + 1;
       return Buffer.from(await deps.googleTTS(text, languageCode, 1), 'base64');
     },
   };
@@ -328,11 +331,14 @@ module.exports = function registerStudio(app, deps) {
       // 3. Voix de synthèse
       const voice = (VOICES[job.dst] || {})[job.gender] || (deps.AZURE_VOICES && deps.AZURE_VOICES[job.dst]);
       let ttsDone = 0, fails = 0;
+      job.diag = { voice: voice || null, lang: job.dst, azure: 0, azureFallback: 0, google: 0, errors: [],
+        sample: segs.length ? { src: String(segs[0].text || '').slice(0, 70), dst: String(segs[0].dub || '').slice(0, 70) } : null };
+      console.log(`🎬 Studio ${job.id} : voix ${voice} (${job.dst}), exemple : « ${job.diag.sample && job.diag.sample.dst} »`);
       setStep(job, 'tts', 46, 'Voix de synthèse');
       await pool(segs, 3, async (s, i) => {
         canceled(job);
         try {
-          const mp3 = await withRetry(() => services.tts(s.dub, job.dst, voice), 3, 1000);
+          const mp3 = await withRetry(() => services.tts(s.dub, job.dst, voice, job.diag), 3, 1000);
           const f = path.join(dir, `t${i}.mp3`);
           fs.writeFileSync(f, mp3);
           s.mp3 = f;
@@ -342,6 +348,7 @@ module.exports = function registerStudio(app, deps) {
       });
       if (fails > segs.length * 0.2) throw new Error(`Synthèse vocale en échec (${fails}/${segs.length} phrases)`);
       job.fails = fails;
+      console.log(`🎬 Studio ${job.id} : synthèse terminée — Azure ${job.diag.azure}, voix de repli ${job.diag.azureFallback}, Google ${job.diag.google}, échecs ${fails}${job.diag.errors.length ? ' | ' + job.diag.errors.join(' ; ') : ''}`);
 
       // 4. Calage sur le minutage d'origine
       canceled(job);
@@ -477,7 +484,7 @@ module.exports = function registerStudio(app, deps) {
   app.get('/studio/status/:id', (req, res) => {
     const job = getJob(req, res); if (!job) return;
     res.json({
-      id: job.id, mode: job.mode, state: job.state, pct: job.pct, msg: job.msg, error: job.error || null,
+      id: job.id, mode: job.mode, state: job.state, pct: job.pct, msg: job.msg, error: job.error || null, diag: job.diag || null,
       duration: job.duration || null, segments: job.segments || 0, fails: job.fails || 0,
       outBytes: job.outBytes || 0,
     });
