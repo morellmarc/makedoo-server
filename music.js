@@ -5,9 +5,12 @@ module.exports = function registerMusic(app, deps) {
   const BASES = deps.pcloudBases || ['https://eapi.pcloud.com', 'https://api.pcloud.com'];
   const okCode = (c) => typeof c === 'string' && /^[A-Za-z0-9]{20,100}$/.test(c);
   const okId = (x) => typeof x === 'string' && /^\d{1,20}$/.test(x);
+  // pCloud vérifie l'origine (Referer) des demandes de lien : on se présente comme la page publique du partage.
+  const refererFor = (base, code) =>
+    `https://${/eapi\./.test(base) ? 'e' : 'u'}.pcloud.link/publink/show?code=${code}`;
   async function call(base, fn, params) {
     const qs = new URLSearchParams(params).toString();
-    const r = await deps.fetch(`${base}/${fn}?${qs}`);
+    const r = await deps.fetch(`${base}/${fn}?${qs}`, { headers: { Referer: refererFor(base, params.code) } });
     return r.json();
   }
   app.get('/music/list', async (req, res) => {
